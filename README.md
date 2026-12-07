@@ -97,7 +97,7 @@ row or the host.
 `lib/` is committed, as in the sibling `@lathly` bundles, so a `github:` install
 needs no build step.
 
-1. Add the bundle to the profile: `"@lathly/dsh-model-failover": "github:Lathly/dsh-model-failover#v0.1.2"` in `profiles/web/package.json` dependencies, and `@lathly/dsh-model-failover` in `dsh.profile.bundles` **after** `@deepseek-ai/dsh-base` — registration order is what puts this listener behind the retry executor.
+1. Add the bundle to the profile: `"@lathly/dsh-model-failover": "github:Lathly/dsh-model-failover#v0.1.3"` in `profiles/web/package.json` dependencies, and `@lathly/dsh-model-failover` in `dsh.profile.bundles` **after** `@deepseek-ai/dsh-base`. Order is not something this plugin may lean on: cord runs a waterfall outermost-first in registration order (`vendor/cordis/src/events.ts:250-263`) and the live host mounted this bundle outermost on 2026-12-07, so the plugin asks the rest of the chain before it decides — which order they were mounted in changes nothing about what the provider's retry budget gets.
 2. Write the ladder on a patch row. Host level reaches every seat, preset sessions
    included; a seat that wants a shorter ladder or none gets its own row inside its preset
    block.
@@ -125,7 +125,7 @@ seat's log.
 
 ## State on this rig
 
-Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.2`), installed in
+Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.3`), installed in
 `profiles/web`, and mounted. The ladder the owner approved — `bailian-tpp/qwen3.8-flash` →
 `basalt/Qwen3.8-Flash-Next-IQ3XXS` → `freellmapi/auto:default` — is a patch row in
 `profiles/web/cordis.patch.yml`, and `pnpm dsh --profile web --dump-config` exits 0 with it
@@ -158,17 +158,38 @@ code: TIMEOUT, redriven: true}` — before `turn/end` carried the provider's `Re
 redrive notice arrived as two ordinary user rows (the notice, and the marker naming which turns
 belonged to the old weights), and the next turn's replies stream from the cloud rung. The state file
 now reads `hops: 1` with `lastHop` naming the same step. So the hook is consulted inside the real
-host, and a hop costs the owner eleven seconds here rather than the ~79 s of the second test: this
-turn recorded one attempt and no `llm/retry` rows, where the earlier dead turn recorded six attempts
-10.5 s apart, and the desk has not established why the retry plugin declined to repeat it.
+host. It also caught a defect, and the ~11 s that turn cost the owner is the reason it matters: this
+turn recorded one attempt and no `llm/retry` row where the 20:21 turn recorded six over ~78 s. This
+bundle sits outermost in the host's `agent/request-error` waterfall, and v0.1.2 decided there without
+awaiting `next()` — which vetoes `dsh-llm-retry` outright, so the hop fired on the provider's *first*
+decline rather than after its retries, and the README's ordering claim was true of the test rig and
+not of the host. v0.1.3 asks the chain first and hands its answer straight back when it asked for
+another attempt, and the suite pins both mount orders. So the hop's timing is a number the profile
+sets instead of an accident: `basalt` declares `retryPolicy.maxRetries: 1` (≈21 s), `bailian-tpp`
+declares 3, and `freellmapi` keeps the default five as the ladder's last rung.
 
-Not proven, and worth a quiet afternoon: why one attempt versus six, and whether a preset-level
+Not proven, and worth a quiet afternoon: whether a preset-level
 patch row *replaces* or *merges* an array config — which is what decides whether `failover: []`
 works as a per-seat opt-out. The runner-stop variant (`ssh infy` and
 `systemctl --user stop basalt.service`) is also untested, and it is a different case rather than an
 easier one: stopping the service leaves the host up, so the lane *refuses* and the code is
 `TRANSPORT`, while a pulled cable takes the WireGuard path down with it, the lane goes quiet, and
 every attempt comes back `TIMEOUT` — which is what the three live tests on 2026-12-07 exercised.
+
+Two numbers the live test did not settle. Where the ~10.3 s per attempt comes from is not pinned to a
+source line: `timeoutMs` is unset on all three routes, so it is inherited from the client library, and
+the harness's own watchdog is `streamIdleTimeoutMs` — default 300 000 ms, and it only bites once a
+stream is open and then goes quiet, which is the timer a slow summary on a loaded lane runs into and
+not the one a dead lane reaches. A route pointed at a black-hole address would pin both that deadline
+and a `TRANSPORT` hop in one experiment, and it needs nobody's cable.
+
+A compaction timeout cannot cause a hop, which is worth writing down because it looks exactly like
+one: `compaction-basic` summarizes through a direct one-shot `ctx.llm.stream()` call
+(`packages/compaction/compaction-basic/src/index.ts:289`), not an agent step request, and
+`agent/request-error` is dispatched only by the agent loop (`packages/core/agent-loop/src/agent.ts:530`).
+A summary that times out is logged as `step compaction failed: …; continuing the turn` and its retries
+come from that plugin's `maxOverflowRetries` (`:240-250`), not from the route's `retryPolicy` — so a
+short local retry budget does not make compaction worse, and no hop can be blamed on a summary.
 
 Start the lane recorder before any of it, and start it detached so it outlives both the host and
 the session under test — as a harness background job it died with the 20:30:55 restart and had one
@@ -203,7 +224,7 @@ files are byte-identical to the ones committed here.
 `tests/composition.spec.ts` boots a real composition — the LLM runtime, a session
 store, the projections, the system prompt, the tool runtime, the agent loop, and
 `dsh-llm-retry` mounted ahead of this plugin — with one scripted adapter registered
-on two provider routes, and checks nine things:
+on two provider routes, and checks ten things:
 
 1. A dead route moves the seat to the next rung and the interrupted prompt continues
    there, with the hop recorded.
@@ -222,6 +243,9 @@ on two provider routes, and checks nine things:
    mounting a row's content hands `apply` references rather than plain values.
 9. The config gate is honest about its contract: a validator that returns the value instead of
    `{ value }` leaves the mounted plugin holding `undefined`, which is what v0.1.0 shipped.
+10. Mounting this bundle ahead of the retry executor is not a licence to veto it: the provider still
+    spends its policy, with `llm/retry` recorded between the attempts on the dead route and the hop
+    after them — the order the live host actually mounted them in.
 
 ## Layout
 

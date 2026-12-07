@@ -118,11 +118,14 @@ failed in. That file is how the desk answers "which ladder is this instance hold
 restarting it; `pid` says which host process it describes. A host that mounted the bundle with
 no ladder writes an empty `ladder` list, which is what made the first outage test on 2026-12-07
 read as if the plugin were absent. Only one row per process should mount this plugin on a
-given path; a second row's writes overwrite the first.
+given path; a second row's writes overwrite the first. A `hops` count that grows against your own
+turn numbers is the cheapest live proof that the listener is consulted inside the host, and
+`lastHop`'s `turn:step` is what ties one of those hops to a `model/selection` record in that
+seat's log.
 
 ## State on this rig
 
-Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.1`), installed in
+Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.2`), installed in
 `profiles/web`, and mounted. The ladder the owner approved — `bailian-tpp/qwen3.8-flash` →
 `basalt/Qwen3.8-Flash-Next-IQ3XXS` → `freellmapi/auto:default` — is a patch row in
 `profiles/web/cordis.patch.yml`, and `pnpm dsh --profile web --dump-config` exits 0 with it
@@ -142,21 +145,35 @@ ran inside an outage the lane recorder clocked: down 20:20:41, reachable again 2
 the first sample after recovery connecting in 0.48 s over the same direct path.
 
 v0.1.1 swaps the hand-written validator for the bundle's own schema — the same path the
-state-file test mounts through, which is why that test now pins the contract — and the state file
-makes what an instance believes readable from disk. What remains unproven is whether the listener
-is consulted inside the real host: a `~/.dsh/model-failover.json` printing the three-rung ladder
-with `hops` still 0 after a provider death points at the hook rather than the config.
+state-file test mounts through, which is why that test now pins the contract — and v0.1.2 makes
+what an instance believes readable from disk. The host that booted at 20:30:55 wrote
+`~/.dsh/model-failover.json` two seconds later naming all three rungs with `hops: 0`, so the
+config half was settled before any behaviour was tested: this time the fiber really held the ladder.
 
-**Outstanding: no behavioural test against a provider that really goes away.** The eight tests
-below exercise the mechanism against a scripted adapter. The live version is a stopped runner
-and a live chat: `ssh infy` and `systemctl --user stop basalt.service`, send a message on a
-local-lane chat, watch the provider's own retries decline, then a `lathly/model-failover` event,
-a `model/selection` record naming `bailian-tpp/qwen3.8-flash`, and the redrive notice asking the
-session to continue there — then start the runner again. Start the lane recorder first:
-`bash scripts/watch-lane.sh http://infy:8080/v1/models 10800 /tmp/failover-watch.log` logs every
-change of reachability with a clock, so the outage is measured rather than remembered, and it shows
-a pulled cable as timeouts rather than refusals. That outage is not a solo act: `infy:8080` also
-carries the pocket lanes, so it waits for the owner to be home.
+**The behavioural test happened at 20:34 on the same night, on the owner's own chat, with a pulled
+cable.** His message landed at 20:34:10, the step's single recorded attempt died 10.5 s later, and in
+the same second the session logged the pair the whole design rests on — `model/selection` →
+`bailian-tpp/qwen3.8-flash`, then `lathly/model-failover` → `{turn: 20, step: 1, from: basalt,
+code: TIMEOUT, redriven: true}` — before `turn/end` carried the provider's `Request timed out.`. The
+redrive notice arrived as two ordinary user rows (the notice, and the marker naming which turns
+belonged to the old weights), and the next turn's replies stream from the cloud rung. The state file
+now reads `hops: 1` with `lastHop` naming the same step. So the hook is consulted inside the real
+host, and a hop costs the owner eleven seconds here rather than the ~79 s of the second test: this
+turn recorded one attempt and no `llm/retry` rows, where the earlier dead turn recorded six attempts
+10.5 s apart, and the desk has not established why the retry plugin declined to repeat it.
+
+Not proven, and worth a quiet afternoon: why one attempt versus six, and whether a preset-level
+patch row *replaces* or *merges* an array config — which is what decides whether `failover: []`
+works as a per-seat opt-out. The runner-stop variant (`ssh infy` and
+`systemctl --user stop basalt.service`) is also untested, though a cable pull is the harsher case:
+it goes quiet instead of refusing, so every attempt returns `TIMEOUT` and never `TRANSPORT`.
+Start the lane recorder before any of it: `bash scripts/watch-lane.sh
+http://infy:8080/v1/models 10800 /tmp/failover-watch.log` logs every change of reachability with a
+clock, so the outage is measured rather than remembered. On the third test the recorder was useless
+as a clock — it had restarted at 20:32:17 with one sample in and saw the lane `down` at 20:34:41,
+lagging the hop — which is its own lesson: the recorder must outlive the host, not run as a job of
+the session that is being tested. That outage is not a solo act either: `infy:8080` carries the
+pocket lanes, so it waits for the owner to be home.
 
 ## Tests
 

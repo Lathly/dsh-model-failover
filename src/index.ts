@@ -247,13 +247,21 @@ export function apply(ctx: Context, config: Config, internals: FailoverInternals
 
   writeState()
 
-  const disposeErrorListener = ctx.on('agent/request-error', (
+  const disposeErrorListener = ctx.on('agent/request-error', async (
     payload: { agent: Agent; turn: number; step: number; provider: string; failure: { message: string; code: string } },
     next: () => Promise<RequestErrorAction>,
   ): Promise<RequestErrorAction> => {
     const { agent, turn, step, provider, failure } = payload
     const codes = new Set(config.codes.get())
-    if (!codes.has(failure.code)) return next()
+    // The provider's own retries belong to `dsh-llm-retry`, and cord runs a waterfall
+    // outermost-first in registration order — which of the two bundles ends up outermost is a
+    // property of the composition, not of this file. So ask the rest of the chain first, and hand
+    // its answer straight back when it asked for another attempt: deciding before it does vetoes
+    // the provider's budget, which is what the 2026-12-07 20:34 live test caught this plugin doing
+    // — one attempt, no `llm/retry` row, and a hop on the provider's very first decline.
+    const settled = await next()
+    if (!codes.has(failure.code)) return settled
+    if (settled?.kind === 'retry') return settled
 
     const currentStep = `${agent.id}:${turn}:${step}`
     if (currentStep !== stepKey) {
@@ -268,8 +276,8 @@ export function apply(ctx: Context, config: Config, internals: FailoverInternals
 
     const rung = config.failover.get().find(route => route.provider !== provider
       && !heldOff.has(route.provider)
-      && !usedThisStep.has(route.provider))
-    if (rung === undefined) return next()
+    && !usedThisStep.has(route.provider))
+    if (rung === undefined) return settled
 
     heldOff.set(provider, instant + config.cooldownMs.get())
     usedThisStep.add(rung.provider)

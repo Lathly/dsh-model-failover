@@ -77,6 +77,8 @@ async function harness(
   failoverConfig: failover.RawConfig = {},
   /** Config references to mount instead of a raw row, as the composition hands them over. */
   resolvedConfig?: failover.Config,
+  /** Mount this plugin before the retry executor instead of after it. */
+  failoverFirst = false,
 ) {
   const adapter = new ScriptedAdapter(entries)
   adapter.configureRetryPolicies(policies)
@@ -90,10 +92,9 @@ async function harness(
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
-  // The retry executor first: it is the listener this plugin must sit behind.
-  await ctx.plugin(Object.assign(async (inner: Context) => {
+  const retryExecutor = Object.assign(async (inner: Context) => {
     await retry.apply(inner, {})
-  }, { inject: retry.inject }))
+  }, { inject: retry.inject })
   const callback = function modelFailover (inner: Context, resolved: failover.Config) {
     mounted.config = resolved
     failover.apply(inner, resolved, { stateFile })
@@ -104,7 +105,16 @@ async function harness(
   const plugin = (resolvedConfig === undefined
     ? Object.assign(callback, { inject: failover.inject, Config: failover.Config })
     : Object.assign(callback, { inject: failover.inject })) as Plugin<failover.RawConfig | failover.Config>
-  await ctx.plugin(plugin, resolvedConfig ?? failoverConfig)
+  // A waterfall runs outermost-first in registration order, so the mount order decides which of
+  // the two listeners owns the decision. Both orders have to land the same way: the provider's
+  // retries first, then a hop. The live composition mounted this one first on 2026-12-07.
+  if (failoverFirst) {
+    await ctx.plugin(plugin, resolvedConfig ?? failoverConfig)
+    await ctx.plugin(retryExecutor)
+  } else {
+    await ctx.plugin(retryExecutor)
+    await ctx.plugin(plugin, resolvedConfig ?? failoverConfig)
+  }
   await ctx.plugin(AgentLoop, { agents: [] })
   ctx.llm.registerAdapter(['mock', 'other'], adapter)
   return { ctx, adapter, mounted, stateFile }
@@ -241,6 +251,31 @@ describe('route failover after an exhausted provider policy', () => {
     expect(agent.session.deriveMessages().at(-1)).toMatchObject({
       source: { kind: 'model', provider: 'other', model: 'other' },
     })
+  })
+
+  it('lets the provider spend its retries even when this plugin mounted ahead of the retry executor', async () => {
+    // The host that booted at 20:30:55 mounted this bundle ahead of `dsh-llm-retry`, and the hop
+    // then fired on the provider's first decline: one attempt and no `llm/retry` row in the seat's
+    // log. Being mounted first is not a licence to veto the provider's own budget.
+    const { ctx, adapter } = await harness([
+      new LlmError('busy', 'RATE_LIMIT'),
+      new LlmError('busy', 'RATE_LIMIT'),
+      textResponse('recovered after the hop'),
+    ], { mock: normalPolicy(1), other: normalPolicy(1) }, {
+      failover: [{ provider: 'other', model: 'other' }],
+    }, undefined, true)
+    context = ctx
+
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('failover-mounted-first'), { provider: 'mock', model: 'mock' })
+    agent.followup(userText('go'))
+    await agent.whenIdle()
+
+    expect(adapter.requests.map(request => request.provider)).toEqual(['mock', 'mock', 'other'])
+    // The retry row belongs between the two attempts, and the hop after it.
+    const trace: string[] = agent.session.snapshotEvents()
+      .map(event => event.type as string)
+      .filter(type => type === 'llm/retry' || type === 'lathly/model-failover')
+    expect(trace).toEqual(['llm/retry', 'lathly/model-failover'])
   })
 
   it('reads the ladder at each failure, so one written after this instance mounted takes effect', async () => {

@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import type { Plugin } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, { createUserMessage, LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, NormalRetryPolicyConfig, ResolvedRetryPolicy, RetryPolicyConfig, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -65,13 +69,19 @@ function userText(text: string) {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
 }
 
+let mountIndex = 0
+
 async function harness(
   entries: ScriptEntry[],
   policies: Readonly<Record<string, RetryPolicyConfig | undefined>>,
-  failoverConfig: failover.Config = {},
+  failoverConfig: failover.RawConfig = {},
+  /** Config references to mount instead of a raw row, as the composition hands them over. */
+  resolvedConfig?: failover.Config,
 ) {
   const adapter = new ScriptedAdapter(entries)
   adapter.configureRetryPolicies(policies)
+  const stateFile = join(tmpdir(), `dsh-model-failover-${++mountIndex}.json`)
+  const mounted: { config?: failover.Config } = {}
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
@@ -84,12 +94,20 @@ async function harness(
   await ctx.plugin(Object.assign(async (inner: Context) => {
     await retry.apply(inner, {})
   }, { inject: retry.inject }))
-  await ctx.plugin(Object.assign(function modelFailover (inner: Context) {
-    failover.apply(inner, failoverConfig)
-  }, { inject: failover.inject }))
+  const callback = function modelFailover (inner: Context, resolved: failover.Config) {
+    mounted.config = resolved
+    failover.apply(inner, resolved, { stateFile })
+  }
+  // Without `resolvedConfig` the argument is a row's content: the composition validates it
+  // through the plugin's own schema and hands the callback the references that schema's
+  // plain output type does not carry, which is what the type below states.
+  const plugin = (resolvedConfig === undefined
+    ? Object.assign(callback, { inject: failover.inject, Config: failover.Config })
+    : Object.assign(callback, { inject: failover.inject })) as Plugin<failover.RawConfig | failover.Config>
+  await ctx.plugin(plugin, resolvedConfig ?? failoverConfig)
   await ctx.plugin(AgentLoop, { agents: [] })
   ctx.llm.registerAdapter(['mock', 'other'], adapter)
-  return { ctx, adapter }
+  return { ctx, adapter, mounted, stateFile }
 }
 
 let context: Context | undefined
@@ -223,5 +241,68 @@ describe('route failover after an exhausted provider policy', () => {
     expect(agent.session.deriveMessages().at(-1)).toMatchObject({
       source: { kind: 'model', provider: 'other', model: 'other' },
     })
+  })
+
+  it('reads the ladder at each failure, so one written after this instance mounted takes effect', async () => {
+    let ladder: readonly failover.FailoverRoute[] = []
+    const { ctx, adapter } = await harness([
+      new LlmError('connection refused', 'TRANSPORT'),
+      textResponse('recovered on other'),
+    ], { mock: normalPolicy(0), other: normalPolicy(0) }, {}, {
+      failover: { get: () => ladder },
+      codes: { get: () => failover.DEFAULT_CODES },
+      cooldownMs: { get: () => 300_000 },
+      redrive: { get: () => true },
+    })
+    context = ctx
+
+    // Written after `apply` ran. The plugin holds the reference rather than the value it
+    // resolved at mount, so the next failure sees this rung.
+    ladder = [{ provider: 'other', model: 'other' }]
+
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('failover-live-ladder'), { provider: 'mock', model: 'mock' })
+    agent.followup(userText('go'))
+    await agent.whenIdle()
+
+    expect(adapter.requests.map(request => `${request.provider}/${request.model}`)).toEqual([
+      'mock/mock',
+      'other/other',
+    ])
+  })
+
+  it('reports the ladder and the hop it holds to its state file', async () => {
+    const { ctx, mounted, stateFile } = await harness([
+      new LlmError('connection refused', 'TRANSPORT'),
+      textResponse('recovered on other'),
+    ], { mock: normalPolicy(0), other: normalPolicy(0) }, {
+      failover: [{ provider: 'other', model: 'other' }],
+      cooldownMs: 12_000,
+    })
+    context = ctx
+
+    // The row is YAML content; what `apply` received is references, which is what a later
+    // patch edit writes into without restarting this instance.
+    expect(mounted.config!.failover).toHaveProperty('get')
+
+    const before = JSON.parse(readFileSync(stateFile, 'utf8'))
+    expect(before).toMatchObject({
+      ladder: ['other/other'],
+      cooldownMs: 12_000,
+      redrive: true,
+      hops: 0,
+    })
+    expect(before.lastHop).toBeUndefined()
+
+    const agent = await ctx.agentLoop.create(brandString<SessionId>('failover-state'), { provider: 'mock', model: 'mock' })
+    agent.followup(userText('go'))
+    await agent.whenIdle()
+
+    const after = JSON.parse(readFileSync(stateFile, 'utf8'))
+    expect(after).toMatchObject({
+      ladder: ['other/other'],
+      hops: 1,
+      lastHop: { from: 'mock', to: 'other/other', code: 'TRANSPORT', step: '1:1' },
+    })
+    expect(after.codes).toEqual([...failover.DEFAULT_CODES])
   })
 })

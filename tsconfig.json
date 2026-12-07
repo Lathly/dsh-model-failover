@@ -5,7 +5,12 @@
     "outDir": "lib",
     "declaration": true,
     "declarationDir": "lib/types",
-    "types": []
+    "types": [
+      "node"
+    ],
+    "typeRoots": [
+      "../deepseek-harness/node_modules/@types"
+    ]
   },
   "include": [
     "src"
@@ -13,6 +18,9 @@
   "references": [
     {
       "path": "../deepseek-harness/vendor/cordis"
+    },
+    {
+      "path": "../deepseek-harness/vendor/schemastery"
     },
     {
       "path": "../deepseek-harness/packages/core/agent"

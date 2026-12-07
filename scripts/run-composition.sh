@@ -51,6 +51,7 @@ cat > "$mirror/tsconfig.json" <<'MIRROR_TSCONFIG'
   ],
   "references": [
     { "path": "../../../vendor/cordis" },
+    { "path": "../../../vendor/schemastery" },
     { "path": "../../core/agent" },
     { "path": "../../core/agent-loop" },
     { "path": "../../core/session" },

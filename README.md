@@ -1,11 +1,12 @@
 # @lathly/dsh-model-failover
 
 A DSH plugin that moves a seat onto a different model route when the route it was
-on has had enough. Without it, a provider that refuses to answer gets retried five
-times on the same dead route and the turn then ends: the retry executor re-runs the
-attempt it already ran. With it, the provider's own retries still run first, and
-what would have been the fifth failure becomes a hop — the seat records another
-route and wakes itself, so the interrupted work continues somewhere that answers.
+on has had enough. Without it, a provider that refuses to answer gets retried on the
+same dead route until its own policy cap (five retries by default, and on a 2026-12-07
+outage that meant six requests and 78 seconds) and the turn then ends: the retry
+executor re-runs the attempt it already ran. With it, the provider's own retries still
+run first, and what would have been the last failure becomes a hop — the seat records
+another route and wakes itself, so the interrupted work continues somewhere that answers.
 
 Built at the desk on 2026-12-07 for the household's own lanes, because "retries the
 same model 5 times then gives up" is the behavior the household has been living with.
@@ -75,6 +76,11 @@ Written on the row the deployment mounts this plugin on. All fields optional.
 | `cooldownMs` | `300000` | How long a provider that failed stays off the ladder. |
 | `redrive` | `true` | Queue the wake after a hop. Set `false` to record the route and let the next human message carry the work. |
 
+The bundle's schema validates the row and fills those defaults. Every field is declared
+volatile, so the plugin receives a reference per field and reads it when a failure arrives:
+an edit of this row on a running host lands in the mounted instance without restarting the
+row or the host.
+
 ```yaml
 - update:
   - id: model-failover
@@ -91,31 +97,50 @@ Written on the row the deployment mounts this plugin on. All fields optional.
 `lib/` is committed, as in the sibling `@lathly` bundles, so a `github:` install
 needs no build step.
 
-1. Add the bundle to the profile: `"@lathly/dsh-model-failover": "github:Lathly/dsh-model-failover#v0.1.0"` in `profiles/web/package.json` dependencies, and `@lathly/dsh-model-failover` in `dsh.profile.bundles` **after** `@deepseek-ai/dsh-base` — registration order is what puts this listener behind the retry executor.
+1. Add the bundle to the profile: `"@lathly/dsh-model-failover": "github:Lathly/dsh-model-failover#v0.1.1"` in `profiles/web/package.json` dependencies, and `@lathly/dsh-model-failover` in `dsh.profile.bundles` **after** `@deepseek-ai/dsh-base` — registration order is what puts this listener behind the retry executor.
 2. Write the ladder on a patch row. Host level reaches every seat, preset sessions
    included; a seat that wants a shorter ladder or none gets its own row inside its preset
    block.
 3. Install, then restart the host once so the new bundle mounts. A ladder written later on
-   the patch layer needs no second restart — `patchReload: "live"` is a config-only watcher and
-   a config row on an already-mounted plugin is exactly the class of change it applies (measured
-   on this profile on 2026-12-06, on another plugin's config row, host PID unchanged).
+   the patch layer needs no restart of its own: the row is config, its fields are volatile
+   references, and the loader commits new values into the mounted instance.
    `@deepseek-ai/*` resolves through the profile's `pnpm-workspace.yaml` overrides to this
    checkout's builds, so the plugin shares one instance of each host package with the composition
    instead of pulling a published copy.
 
+## Reading a running instance
+
+The web host writes its log to the terminal it started from, so this plugin also writes
+`model-failover.json` under the DSH home (`DSH_HOME`, else `~/.dsh`) at mount and after each
+hop: `mountedAt`, `pid`, the ladder as `provider/model` names, `codes`, `cooldownMs`, `redrive`,
+`hops`, and `lastHop` with the route left, the route taken, the code, and the `turn:step` it
+failed in. That file is how the desk answers "which ladder is this instance holding" without
+restarting it; `pid` says which host process it describes. A host that mounted the bundle with
+no ladder writes an empty `ladder` list, which is what made the first outage test on 2026-12-07
+read as if the plugin were absent. Only one row per process should mount this plugin on a
+given path; a second row's writes overwrite the first.
+
 ## State on this rig
 
-Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.0`), installed in
-`profiles/web`, and mounted: `pnpm dsh --profile web --dump-config` exits 0 and prints the
-`model-failover` node carrying the three-rung ladder the owner approved —
-`bailian-tpp/qwen3.8-flash` → `basalt/Qwen3.8-Flash-Next-IQ3XXS` → `freellmapi/auto:default` —
-written on the patch layer on 2026-12-07 and accepted by this plugin's own `validateConfig`.
+Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.1`), installed in
+`profiles/web`, and mounted. The ladder the owner approved — `bailian-tpp/qwen3.8-flash` →
+`basalt/Qwen3.8-Flash-Next-IQ3XXS` → `freellmapi/auto:default` — is a patch row in
+`profiles/web/cordis.patch.yml`, and `pnpm dsh --profile web --dump-config` exits 0 with it
+attached to the `model-failover` node.
 
-**Outstanding: no behavioural test against a provider that really goes away.** The six tests
+The first outage test on 2026-12-07 did not hop, and the reason was this bundle's own mount
+order rather than the mechanism: the host that booted at 07:12 mounted the row the bundle
+contributes, which carries no config, so that instance held an empty ladder; the ladder row
+landed 79 minutes later on a patch layer that never put it in front of the running instance.
+Same PID from boot to the failed turn, no `lathly/model-failover` record and no
+`model/selection` record in the seat's log. v0.1.1 removes the mount-time read, and the state
+file removes the guesswork. The host has been restarted since with the row on disk.
+
+**Outstanding: no behavioural test against a provider that really goes away.** The eight tests
 below exercise the mechanism against a scripted adapter. The live version is a stopped runner
 and a live chat: `ssh infy` and `systemctl --user stop basalt.service`, send a message on a
-local-lane chat, watch the five retries decline, then a `lathly/model-failover` event, a
-`model/selection` record naming `bailian-tpp/qwen3.8-flash`, and the redrive notice asking the
+local-lane chat, watch the provider's own retries decline, then a `lathly/model-failover` event,
+a `model/selection` record naming `bailian-tpp/qwen3.8-flash`, and the redrive notice asking the
 session to continue there — then start the runner again. That outage is not a solo act:
 `infy:8080` also carries the pocket lanes, so it waits for the owner to be home.
 
@@ -133,7 +158,7 @@ files are byte-identical to the ones committed here.
 `tests/composition.spec.ts` boots a real composition — the LLM runtime, a session
 store, the projections, the system prompt, the tool runtime, the agent loop, and
 `dsh-llm-retry` mounted ahead of this plugin — with one scripted adapter registered
-on two provider routes, and checks six things:
+on two provider routes, and checks eight things:
 
 1. A dead route moves the seat to the next rung and the interrupted prompt continues
    there, with the hop recorded.
@@ -146,6 +171,10 @@ on two provider routes, and checks six things:
    route, then the turn ends.
 6. Ordering: the provider's own retries run first; the hop happens only after they
    are exhausted.
+7. A ladder written after this instance mounted takes effect: the plugin holds the
+   reference, not the value it resolved at mount.
+8. The instance reports the ladder it holds, and the hop it took, to its state file;
+   mounting a row's content hands `apply` references rather than plain values.
 
 ## Layout
 

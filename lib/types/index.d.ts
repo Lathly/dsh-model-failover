@@ -26,9 +26,20 @@
  *
  * A provider that failed is held off the ladder for `cooldownMs`, which is what
  * keeps a seat from ping-ponging between two dead routes.
+ *
+ * Every config field is declared volatile, so the values are read from their
+ * references at each failure: a ladder written on the patch layer of a running
+ * host is committed into this instance by the loader's volatile update and takes
+ * effect on the next failure, with no restart of the row or the host.
+ *
+ * The instance writes `model-failover.json` under the DSH home at mount and after
+ * each hop, naming the ladder, codes, cooldown and last move it holds. The web host
+ * logs to its own terminal, so this file is how the desk reads what a running
+ * instance believes without restarting it.
  * @module @lathly/dsh-model-failover
  */
-import type { Context } from '@deepseek-ai/cordis';
+import type { Context, Volatile } from '@deepseek-ai/cordis';
+import z from '@deepseek-ai/schemastery';
 export declare const name = "model-failover";
 /** This plugin declares no services: the Agent and its Session arrive with each event payload. */
 export declare const inject: readonly string[];
@@ -42,12 +53,11 @@ export interface FailoverRoute {
     reasoningEffort?: string;
 }
 /**
- * Plugin config, read from the row the deployment mounts this plugin on.
- * `failover` is the ladder walked when a provider's own retry policy is done.
- * Omit it, or leave it empty, and the plugin has no opinion on any failure: the
- * same behavior as not mounting it.
+ * The row config as a deployment writes it: `failover` is the ladder walked when
+ * a provider's own retry policy is done. Omit it, or leave it empty, and the plugin
+ * has no opinion on any failure: the same behavior as not mounting it.
  */
-export interface Config {
+export interface RawConfig {
     /** Routes to move onto, in priority order. The provider whose request just failed is never one of them. */
     failover?: readonly FailoverRoute[];
     /** Failure codes that may trigger a hop. Defaults to the harness's retryable set. */
@@ -57,19 +67,26 @@ export interface Config {
     /** Queue the notice that wakes the driver after a hop. Defaults to true. */
     redrive?: boolean;
 }
+/**
+ * Plugin config as the composition hands it to this plugin: stable references, one
+ * per field, read with `get()` whenever a failure arrives.
+ */
+export interface Config {
+    /** Routes to move onto, in priority order. The provider whose request just failed is never one of them. */
+    failover: Volatile<readonly FailoverRoute[]>;
+    /** Failure codes that may trigger a hop. */
+    codes: Volatile<readonly string[]>;
+    /** How long a provider that failed stays off the ladder, in milliseconds. */
+    cooldownMs: Volatile<number>;
+    /** Whether a hop queues the notice that wakes the driver. */
+    redrive: Volatile<boolean>;
+}
 /** Codes that move a seat by default: the harness's own retryable set. */
 export declare const DEFAULT_CODES: readonly string[];
 /** Default hold-off for a provider that just failed, in milliseconds. */
 export declare const DEFAULT_COOLDOWN_MS = 300000;
-/** Validate the row config so a malformed ladder fails loud at load. */
-export declare function validateConfig(value: unknown): Config;
-/** Standard-schema validator the composition applies to the row config at load. */
-export declare const Config: {
-    readonly '~standard': {
-        readonly version: 1;
-        readonly validate: (value: unknown) => Config;
-    };
-};
+/** File under the DSH home where a mounted instance reports the config it holds. */
+export declare const STATE_FILENAME = "model-failover.json";
 declare module '@deepseek-ai/dsh-session/types' {
     interface SessionEventMap {
         /** Durable record of one route hop: the provider whose request failed and the route the Agent moved to. */
@@ -95,17 +112,47 @@ export interface ModelFailoverEventData {
     /** Whether a driver wake is owed at the next idle boundary. */
     redriven: boolean;
 }
-/** Non-serializable hooks that keep timing deterministic in tests. */
+/** Non-serializable hooks that keep timing and the state file deterministic in tests. */
 export interface FailoverInternals {
-    /** Clock in epoch milliseconds used for provider hold-off. Defaults to `Date.now`. */
+    /** Clock in epoch milliseconds used for provider hold-off and state timestamps. Defaults to `Date.now`. */
     now?: () => number;
+    /** Where the instance reports the config it holds. Defaults to `model-failover.json` under `DSH_HOME` or `~/.dsh`. */
+    stateFile?: string;
 }
+/** Standard-schema validator the composition applies to the row config at load. */
+export declare const Config: z<Schemastery.ObjectS<NoInfer<{
+    failover: z<NoInfer<({
+        provider?: string | null;
+        model?: string | null;
+        reasoningEffort?: string | null;
+    } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
+        provider: z<string, string, "defined">;
+        model: z<string, string, "defined">;
+        reasoningEffort: z<string, string, "plain">;
+    }>>[]>, "volatile-defined">;
+    codes: z<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
+    cooldownMs: z<number, number, "volatile-defined">;
+    redrive: z<boolean, boolean, "volatile-defined">;
+}>>, Schemastery.ObjectT<NoInfer<{
+    failover: z<NoInfer<({
+        provider?: string | null;
+        model?: string | null;
+        reasoningEffort?: string | null;
+    } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
+        provider: z<string, string, "defined">;
+        model: z<string, string, "defined">;
+        reasoningEffort: z<string, string, "plain">;
+    }>>[]>, "volatile-defined">;
+    codes: z<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
+    cooldownMs: z<number, number, "volatile-defined">;
+    redrive: z<boolean, boolean, "volatile-defined">;
+}>>, "plain">;
 /**
  * Move a seat onto the next ladder route when its provider's retry policy declines
  * an attempt, and wake it at the idle boundary so the interrupted work continues there.
  * @param ctx - plugin context that owns the listeners, the hold-off map and the owed wakes.
- * @param config - the row config, validated; its `failover` ladder drives the hops.
- * @param internals - non-serializable clock hook for tests.
+ * @param config - the row config as resolved references; the ladder is read from them per failure.
+ * @param internals - non-serializable clock and state-file hooks for tests.
  */
-export declare function apply(ctx: Context, config?: Config, internals?: FailoverInternals): void;
+export declare function apply(ctx: Context, config: Config, internals?: FailoverInternals): void;
 //# sourceMappingURL=index.d.ts.map

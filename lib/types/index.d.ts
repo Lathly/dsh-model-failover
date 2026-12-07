@@ -36,6 +36,17 @@
  * each hop, naming the ladder, codes, cooldown and last move it holds. The web host
  * logs to its own terminal, so this file is how the desk reads what a running
  * instance believes without restarting it.
+ *
+ * The bundle keeps its trail out of the Session log's event vocabulary. The hop is
+ * already durable there as the `model/selection` record that `agent.model.select()`
+ * writes, plus the redrive notice naming the route left, the route taken and the
+ * failure code as an ordinary user message; the instance adds a `history` ledger to
+ * its state file, newest first, with the session id of each hop. Writing an event
+ * type of its own needs either the harness's `ignorable` marker or
+ * `appendPluginRecord`, and v0.1.0-v0.1.3 shipped neither correctly: see the
+ * README's state section for the repair and for why `appendPluginRecord` is
+ * unreachable from a bundle installed outside the checkout while the host runs
+ * from source.
  * @module @lathly/dsh-model-failover
  */
 import type { Context, Volatile } from '@deepseek-ai/cordis';
@@ -87,29 +98,23 @@ export declare const DEFAULT_CODES: readonly string[];
 export declare const DEFAULT_COOLDOWN_MS = 300000;
 /** File under the DSH home where a mounted instance reports the config it holds. */
 export declare const STATE_FILENAME = "model-failover.json";
-declare module '@deepseek-ai/dsh-session/types' {
-    interface SessionEventMap {
-        /** Durable record of one route hop: the provider whose request failed and the route the Agent moved to. */
-        'lathly/model-failover': ModelFailoverEventData;
-    }
-}
-/** Payload of the `lathly/model-failover` record. */
-export interface ModelFailoverEventData {
-    /** Turn the failed request belonged to. */
-    turn: number;
-    /** Step the failed request belonged to. */
-    step: number;
+/** How many hops the state file keeps in `history`, newest first. */
+export declare const HISTORY_LIMIT = 20;
+/** One hop, as the instance's own ledger and its state file hold it. */
+export interface FailoverHop {
+    /** ISO time of the hop. */
+    at: string;
+    /** Session whose Agent moved. */
+    session: string;
     /** Provider route whose request failed and which the Agent left. */
     from: string;
-    /** Route recorded for the Agent's next step. */
-    to: {
-        provider: string;
-        model: string;
-        reasoningEffort?: string;
-    };
+    /** Route recorded for the Agent's next step, as `provider/model`. */
+    to: string;
     /** Failure code that triggered the hop. */
     code: string;
-    /** Whether a driver wake is owed at the next idle boundary. */
+    /** `turn:step` the failed request belonged to. */
+    step: string;
+    /** Whether a driver wake was owed at the next idle boundary. */
     redriven: boolean;
 }
 /** Non-serializable hooks that keep timing and the state file deterministic in tests. */

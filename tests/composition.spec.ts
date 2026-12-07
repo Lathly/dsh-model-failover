@@ -7,7 +7,7 @@ import type { Plugin } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, { createUserMessage, LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, NormalRetryPolicyConfig, ResolvedRetryPolicy, RetryPolicyConfig, StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { KNOWN_SESSION_EVENT_TYPES, type SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -145,16 +145,18 @@ describe('route failover after an exhausted provider policy', () => {
       'mock/mock',
       'other/other',
     ])
-    const failovers = agent.session.snapshotEvents().filter(event => event.type === 'lathly/model-failover')
-    expect(failovers).toHaveLength(1)
-    expect(failovers[0]?.data).toMatchObject({
-      from: 'mock',
-      to: { provider: 'other', model: 'other' },
-      code: 'TRANSPORT',
-      redriven: true,
-    })
     expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection').map(event => event.data))
       .toEqual([{ provider: 'other', model: 'other' }])
+    // The hop's trail is made only of types the harness ships: the new route as a
+    // `model/selection` record, and the notice that woke the driver naming the route
+    // left, the route taken and the code. v0.1.0 to v0.1.3 appended a
+    // `lathly/model-failover` event instead — a required event of a type the harness
+    // does not ship — and a build without this bundle refused to open the log at it.
+    const notices = agent.session.snapshotEvents().filter(event => event.type === 'user/message')
+      .map(event => JSON.stringify(event.data))
+    expect(notices.some(entry => entry.includes('Model request on mock failed (TRANSPORT)')
+      && entry.includes('moved to other/other for its next step'))).toBe(true)
+    expect(agent.session.snapshotEvents().filter(event => !KNOWN_SESSION_EVENT_TYPES.has(event.type))).toEqual([])
     // The prompt the dead route interrupted is still in the continued turn.
     const continued = adapter.requests[1]!.messages.map(message => JSON.stringify(message))
     expect(continued.some(entry => entry.includes('"go"'))).toBe(true)
@@ -198,11 +200,11 @@ describe('route failover after an exhausted provider policy', () => {
     // The hop lands on `other`, which also fails; `mock` is held off, so there is
     // no rung left and the work stops rather than cycling.
     expect(adapter.requests.map(request => request.provider)).toEqual(['mock', 'other'])
-    expect(agent.session.snapshotEvents().filter(event => event.type === 'lathly/model-failover')).toHaveLength(1)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(1)
   })
 
   it('takes no opinion on a code outside the configured set', async () => {
-    const { ctx, adapter } = await harness([
+    const { ctx, adapter, stateFile } = await harness([
       new LlmError('credential rejected', 'AUTH'),
     ], { mock: normalPolicy(0), other: normalPolicy(0) }, {
       failover: [{ provider: 'other', model: 'other' }],
@@ -214,8 +216,8 @@ describe('route failover after an exhausted provider policy', () => {
     await agent.whenIdle()
 
     expect(adapter.requests.map(request => request.provider)).toEqual(['mock'])
-    expect(agent.session.snapshotEvents().some(event => event.type === 'lathly/model-failover')).toBe(false)
     expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).history).toEqual([])
   })
 
   it('leaves the provider policy in charge when the ladder is empty', async () => {
@@ -274,8 +276,8 @@ describe('route failover after an exhausted provider policy', () => {
     // The retry row belongs between the two attempts, and the hop after it.
     const trace: string[] = agent.session.snapshotEvents()
       .map(event => event.type as string)
-      .filter(type => type === 'llm/retry' || type === 'lathly/model-failover')
-    expect(trace).toEqual(['llm/retry', 'lathly/model-failover'])
+      .filter(type => type === 'llm/retry' || type === 'model/selection')
+    expect(trace).toEqual(['llm/retry', 'model/selection'])
   })
 
   it('reads the ladder at each failure, so one written after this instance mounted takes effect', async () => {
@@ -353,6 +355,7 @@ describe('route failover after an exhausted provider policy', () => {
       hops: 0,
     })
     expect(before.lastHop).toBeUndefined()
+    expect(before.history).toEqual([])
 
     const agent = await ctx.agentLoop.create(brandString<SessionId>('failover-state'), { provider: 'mock', model: 'mock' })
     agent.followup(userText('go'))
@@ -363,6 +366,15 @@ describe('route failover after an exhausted provider policy', () => {
       ladder: ['other/other'],
       hops: 1,
       lastHop: { from: 'mock', to: 'other/other', code: 'TRANSPORT', step: '1:1' },
+    })
+    expect(after.history).toEqual([after.lastHop])
+    expect(after.lastHop).toMatchObject({
+      session: 'failover-state',
+      from: 'mock',
+      to: 'other/other',
+      code: 'TRANSPORT',
+      step: '1:1',
+      redriven: true,
     })
     expect(after.codes).toEqual([...failover.DEFAULT_CODES])
   })

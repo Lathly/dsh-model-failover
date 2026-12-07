@@ -36,6 +36,17 @@
  * each hop, naming the ladder, codes, cooldown and last move it holds. The web host
  * logs to its own terminal, so this file is how the desk reads what a running
  * instance believes without restarting it.
+ *
+ * The bundle keeps its trail out of the Session log's event vocabulary. The hop is
+ * already durable there as the `model/selection` record that `agent.model.select()`
+ * writes, plus the redrive notice naming the route left, the route taken and the
+ * failure code as an ordinary user message; the instance adds a `history` ledger to
+ * its state file, newest first, with the session id of each hop. Writing an event
+ * type of its own needs either the harness's `ignorable` marker or
+ * `appendPluginRecord`, and v0.1.0-v0.1.3 shipped neither correctly: see the
+ * README's state section for the repair and for why `appendPluginRecord` is
+ * unreachable from a bundle installed outside the checkout while the host runs
+ * from source.
  * @module @lathly/dsh-model-failover
  */
 
@@ -110,26 +121,24 @@ export const DEFAULT_COOLDOWN_MS = 300_000
 /** File under the DSH home where a mounted instance reports the config it holds. */
 export const STATE_FILENAME = 'model-failover.json'
 
-declare module '@deepseek-ai/dsh-session/types' {
-  interface SessionEventMap {
-    /** Durable record of one route hop: the provider whose request failed and the route the Agent moved to. */
-    'lathly/model-failover': ModelFailoverEventData
-  }
-}
+/** How many hops the state file keeps in `history`, newest first. */
+export const HISTORY_LIMIT = 20
 
-/** Payload of the `lathly/model-failover` record. */
-export interface ModelFailoverEventData {
-  /** Turn the failed request belonged to. */
-  turn: number
-  /** Step the failed request belonged to. */
-  step: number
+/** One hop, as the instance's own ledger and its state file hold it. */
+export interface FailoverHop {
+  /** ISO time of the hop. */
+  at: string
+  /** Session whose Agent moved. */
+  session: string
   /** Provider route whose request failed and which the Agent left. */
   from: string
-  /** Route recorded for the Agent's next step. */
-  to: { provider: string; model: string; reasoningEffort?: string }
+  /** Route recorded for the Agent's next step, as `provider/model`. */
+  to: string
   /** Failure code that triggered the hop. */
   code: string
-  /** Whether a driver wake is owed at the next idle boundary. */
+  /** `turn:step` the failed request belonged to. */
+  step: string
+  /** Whether a driver wake was owed at the next idle boundary. */
   redriven: boolean
 }
 
@@ -166,18 +175,9 @@ interface FailoverState {
   /** Hops this instance has recorded. */
   hops: number
   /** The most recent hop, absent until the first one. */
-  lastHop?: {
-    /** ISO time of the hop. */
-    at: string
-    /** Provider the Agent left. */
-    from: string
-    /** Route the Agent moved to. */
-    to: string
-    /** Failure code that triggered the hop. */
-    code: string
-    /** Turn and step the failed request belonged to. */
-    step: string
-  }
+  lastHop?: FailoverHop
+  /** The {@link HISTORY_LIMIT} most recent hops, newest first. */
+  history: FailoverHop[]
 }
 
 /** Non-serializable hooks that keep timing and the state file deterministic in tests. */
@@ -221,9 +221,15 @@ export function apply(ctx: Context, config: Config, internals: FailoverInternals
   let stepKey = ''
   let usedThisStep = new Set<string>()
   let hops = 0
+  /** Hops this instance has recorded, newest first, capped at {@link HISTORY_LIMIT}. */
+  const history: FailoverHop[] = []
 
   /** Report the config this instance is holding, so a running host is readable from disk. */
-  const writeState = (lastHop?: FailoverState['lastHop']): void => {
+  const writeState = (hop?: FailoverHop): void => {
+    if (hop !== undefined) {
+      history.unshift(hop)
+      if (history.length > HISTORY_LIMIT) history.length = HISTORY_LIMIT
+    }
     const state: FailoverState = {
       mountedAt,
       at: new Date(now()).toISOString(),
@@ -233,7 +239,8 @@ export function apply(ctx: Context, config: Config, internals: FailoverInternals
       cooldownMs: config.cooldownMs.get(),
       redrive: config.redrive.get(),
       hops,
-      ...(lastHop === undefined ? {} : { lastHop }),
+      history: [...history],
+      ...(hop === undefined ? {} : { lastHop: hop }),
     }
     try {
       mkdirSync(dirname(stateFile), { recursive: true })
@@ -291,14 +298,15 @@ export function apply(ctx: Context, config: Config, internals: FailoverInternals
     const redrive = config.redrive.get()
     if (redrive) owedWakes.set(agent.id, { from: provider, to, code: failure.code })
     agent.model.select(to)
-    agent.session.append('lathly/model-failover', { turn, step, from: provider, to, code: failure.code, redriven: redrive })
     hops += 1
     writeState({
       at: new Date(instant).toISOString(),
+      session: agent.session.id,
       from: provider,
       to: `${to.provider}/${to.model}`,
       code: failure.code,
       step: `${turn}:${step}`,
+      redriven: redrive,
     })
 
     // No retry is asked for: the step keeps the selection it was prepared with, so

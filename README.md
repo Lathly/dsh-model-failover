@@ -35,8 +35,8 @@ So the plugin does two things, at the two boundaries that make them legal:
 1. On `agent/request-error` — reached after `@deepseek-ai/dsh-llm-retry` has
    declined, because waterfall listeners run in registration order and this bundle
    mounts downstream of `@deepseek-ai/dsh-base` — it records the next ladder route
-   with `agent.model.select()`, appends a `lathly/model-failover` record, and asks
-   for no retry. The turn ends with the provider's own error.
+   with `agent.model.select()` and asks for no retry. The turn ends with the
+   provider's own error.
 2. On the `agent/status` transition to `idle` it queues the notice that wakes the
    driver, which is where the interrupted turn's input is picked up on the new lane.
 
@@ -51,10 +51,13 @@ It does:
 - Hold a provider that failed off the ladder for `cooldownMs`, so two dead routes
   do not ping-pong a seat between them. When no rung is left, the work stops and
   the provider's error is what surfaces.
-- Write its own trail in the seat's log: one `lathly/model-failover` record per hop
-  (the route left, the route taken, the failure code) beside the `model/selection`
-  record the hop caused. Which model ran which leg is reconstructable from the
-  session log, which is the household's rule for a route change.
+- Leave the hop reconstructable from the seat's log, using only event types the harness
+  ships: the `model/selection` record the hop caused, and — with `redrive` on — the wake
+  notice naming the route left, the route taken and the failure code. With `redrive`
+  off the log shows the new route but not the failure behind it; the state file's
+  `history` still names both. Which model ran which leg is the household's rule for a
+  route change, and the ledger in `model-failover.json` is what makes it listable
+  across sessions without opening one.
 
 It does not:
 
@@ -105,27 +108,38 @@ needs no build step.
    the patch layer needs no restart of its own: the row is config, its fields are volatile
    references, and the loader commits new values into the mounted instance.
    `@deepseek-ai/*` resolves through the profile's `pnpm-workspace.yaml` overrides to this
-   checkout's builds, so the plugin shares one instance of each host package with the composition
-   instead of pulling a published copy.
+   checkout, so the plugin never pulls a published copy — but it resolves to the checkout's
+   **builds** (`lib/index.js`), while a source-launched host (`node --import tsx/esm
+   apps/cli/src/bin.ts web`) runs the same packages from **`src`**. Measured 2026-12-07: a file
+   in `profiles/web/node_modules` resolves `@deepseek-ai/dsh-session` to
+   `packages/core/session/lib/index.js` whatever the cwd is, and its `Session` is not the
+   `Session` the host constructed — `instanceof`, private members, and any helper that reaches a
+   private member, such as `appendPluginRecord`, fail across that line with
+   `Receiver must be an instance of class Session`. Plain exported functions
+   (`createUserMessage`, config schemas) and instance methods on host-owned objects are safe,
+   which is why this bundle uses only those.
 
 ## Reading a running instance
 
 The web host writes its log to the terminal it started from, so this plugin also writes
 `model-failover.json` under the DSH home (`DSH_HOME`, else `~/.dsh`) at mount and after each
 hop: `mountedAt`, `pid`, the ladder as `provider/model` names, `codes`, `cooldownMs`, `redrive`,
-`hops`, and `lastHop` with the route left, the route taken, the code, and the `turn:step` it
-failed in. That file is how the desk answers "which ladder is this instance holding" without
-restarting it; `pid` says which host process it describes. A host that mounted the bundle with
-no ladder writes an empty `ladder` list, which is what made the first outage test on 2026-12-07
-read as if the plugin were absent. Only one row per process should mount this plugin on a
-given path; a second row's writes overwrite the first. A `hops` count that grows against your own
-turn numbers is the cheapest live proof that the listener is consulted inside the host, and
-`lastHop`'s `turn:step` is what ties one of those hops to a `model/selection` record in that
-seat's log.
+`hops`, `history` — the `HISTORY_LIMIT` (20) most recent hops, newest first, each naming the
+session id, the route left, the route taken, the code and the `turn:step` it failed in — and
+`lastHop`, the newest entry. That file is how the desk answers "which ladder is this instance
+holding" without restarting it; `pid` says which host process it describes, and `history` is the
+one place to list a host's hops without opening a session log. It is a report, not a store: some
+host rewrites it whole after each hop, and the ledger is kept in memory and capped, so a restart
+empties it and `hops` starts from zero. A host that mounted the bundle with no ladder writes an
+empty `ladder` list, which is what made the first outage test on 2026-12-07 read as if the plugin
+were absent. Only one row per process should mount this plugin on a given path; a second row's
+writes overwrite the first. A `hops` count that grows against your own turn numbers is the
+cheapest live proof that the listener is consulted inside the host, and `lastHop`'s `turn:step`
+is what ties one of those hops to a `model/selection` record in that seat's log.
 
 ## State on this rig
 
-Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.3`), installed in
+Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.4`), installed in
 `profiles/web`, and mounted. The ladder the owner approved — `bailian-tpp/qwen3.8-flash` →
 `basalt/Qwen3.8-Flash-Next-IQ3XXS` → `freellmapi/auto:default` — is a patch row in
 `profiles/web/cordis.patch.yml`, and `pnpm dsh --profile web --dump-config` exits 0 with it
@@ -210,6 +224,32 @@ pins the hostname to its Tailscale address before the first probe and sends the 
 to the plain URL with a warning line if Tailscale has no answer. That outage is not a solo act
 either: `infy:8080` carries the pocket lanes, so it waits for the owner to be home.
 
+A hop cost a seat its whole history, and the cause was this bundle's own audit row. The lane quoted
+above hopped at 20:34, and after the next host restart that conversation would not open:
+`session "session-9a38916c…" contains event type "lathly/model-failover" (seq 3219) unknown to this
+harness and not marked ignorable; refusing to interpret the log`. `KNOWN_SESSION_EVENT_TYPES`
+(`packages/core/session/src/known-event-types.ts`) is a literal set the harness generates from its
+own `SessionEventMap`, so augmenting that map from outside the checkout is a compile-time claim
+only: a reader meeting a type it does not ship without `ignorable: true` must treat it as a required
+event of a newer build and refuses the log
+(`packages/session/session-persistence/src/storage-contract.ts:69-80`). The write path accepted it,
+so the bundle looked healthy until the seat was reopened. It also cost more than that one seat: the
+session-query index refuses a whole pass over a session it cannot read, so desk-wide session search
+and every title in the sidebar answered `SESSION_QUERY_PERSISTENCE_FAILED` until the row was
+repaired. The repair promoted that single envelope in place — seq 3219 to `plugin:model-failover/hop`
+with `ignorable: true`, the harness's own promotion for an opaque record
+(`session-format-v3-to-v4/src/extension-identities.ts:76`) — keeping seq, time and payload, and the
+plaintext grew by the 21 bytes those two changes cost; the original file is at
+`~/.dsh/backup/failover-record-20261207/`. Search and titles came back on the next index pass.
+
+v0.1.4 writes no event type of its own. `appendPluginRecord` is the door the harness gives plugin
+data and this bundle cannot use it from where it is installed, for the two-`Session` reason in the
+mount note above: `SessionStore` exposes no record append, so the door is a module-private method on
+the class that built the instance. The harness points the same way for a different reason —
+`appendPluginRecord` is reserved for packages under `packages/experimental/`, whose `PluginRecordMap`
+declarations the catalog is generated from (`packages/core/session/README.md`). What a bundle can own
+is its own report file, so the hop's machine-readable trail moved there.
+
 ## Tests
 
 ```bash
@@ -224,10 +264,11 @@ files are byte-identical to the ones committed here.
 `tests/composition.spec.ts` boots a real composition — the LLM runtime, a session
 store, the projections, the system prompt, the tool runtime, the agent loop, and
 `dsh-llm-retry` mounted ahead of this plugin — with one scripted adapter registered
-on two provider routes, and checks ten things:
+on two provider routes, and checks eleven things:
 
 1. A dead route moves the seat to the next rung and the interrupted prompt continues
-   there, with the hop recorded.
+   there, with the new route recorded as a `model/selection` record and the wake notice
+   naming the route left, the route taken and the code.
 2. The provider that just failed is never the route recorded, even when it is rung one.
 3. A provider that failed is held off, so a second dead route ends the work instead
    of cycling.
@@ -239,13 +280,16 @@ on two provider routes, and checks ten things:
    are exhausted.
 7. A ladder written after this instance mounted takes effect: the plugin holds the
    reference, not the value it resolved at mount.
-8. The instance reports the ladder it holds, and the hop it took, to its state file;
-   mounting a row's content hands `apply` references rather than plain values.
+8. The instance reports the ladder it holds, and the hop it took with its session id, to
+   its state file; mounting a row's content hands `apply` references rather than plain values.
 9. The config gate is honest about its contract: a validator that returns the value instead of
    `{ value }` leaves the mounted plugin holding `undefined`, which is what v0.1.0 shipped.
 10. Mounting this bundle ahead of the retry executor is not a licence to veto it: the provider still
     spends its policy, with `llm/retry` recorded between the attempts on the dead route and the hop
     after them — the order the live host actually mounted them in.
+11. The seat's log ends up holding no event type the harness does not ship. This is the check
+    v0.1.0 to v0.1.3 would have failed, and it is the only reason the defect above was caught
+    offline rather than on someone's conversation.
 
 ## Layout
 

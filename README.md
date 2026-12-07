@@ -92,11 +92,32 @@ Written on the row the deployment mounts this plugin on. All fields optional.
 needs no build step.
 
 1. Add the bundle to the profile: `"@lathly/dsh-model-failover": "github:Lathly/dsh-model-failover#v0.1.0"` in `profiles/web/package.json` dependencies, and `@lathly/dsh-model-failover` in `dsh.profile.bundles` **after** `@deepseek-ai/dsh-base` — registration order is what puts this listener behind the retry executor.
-2. Write the ladder on the host patch row, per seat, as above.
-3. Install and restart the host. `@deepseek-ai/*` resolves through the profile's `pnpm-workspace.yaml` overrides to this checkout's builds, so the plugin shares one instance of each host package with the composition instead of pulling a published copy.
+2. Write the ladder on a patch row. Host level reaches every seat, preset sessions
+   included; a seat that wants a shorter ladder or none gets its own row inside its preset
+   block.
+3. Install, then restart the host once so the new bundle mounts. A ladder written later on
+   the patch layer needs no second restart — `patchReload: "live"` is a config-only watcher and
+   a config row on an already-mounted plugin is exactly the class of change it applies (measured
+   on this profile on 2026-12-06, on another plugin's config row, host PID unchanged).
+   `@deepseek-ai/*` resolves through the profile's `pnpm-workspace.yaml` overrides to this
+   checkout's builds, so the plugin shares one instance of each host package with the composition
+   instead of pulling a published copy.
 
-The repo has no git remote yet; push it to `Lathly/dsh-model-failover` before
-mounting it by `github:`.
+## State on this rig
+
+Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.0`), installed in
+`profiles/web`, and mounted: `pnpm dsh --profile web --dump-config` exits 0 and prints the
+`model-failover` node carrying the three-rung ladder the owner approved —
+`bailian-tpp/qwen3.8-flash` → `basalt/Qwen3.8-Flash-Next-IQ3XXS` → `freellmapi/auto:default` —
+written on the patch layer on 2026-12-07 and accepted by this plugin's own `validateConfig`.
+
+**Outstanding: no behavioural test against a provider that really goes away.** The six tests
+below exercise the mechanism against a scripted adapter. The live version is a stopped runner
+and a live chat: `ssh infy` and `systemctl --user stop basalt.service`, send a message on a
+local-lane chat, watch the five retries decline, then a `lathly/model-failover` event, a
+`model/selection` record naming `bailian-tpp/qwen3.8-flash`, and the redrive notice asking the
+session to continue there — then start the runner again. That outage is not a solo act:
+`infy:8080` also carries the pocket lanes, so it waits for the owner to be home.
 
 ## Tests
 

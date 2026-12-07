@@ -141,8 +141,11 @@ below exercise the mechanism against a scripted adapter. The live version is a s
 and a live chat: `ssh infy` and `systemctl --user stop basalt.service`, send a message on a
 local-lane chat, watch the provider's own retries decline, then a `lathly/model-failover` event,
 a `model/selection` record naming `bailian-tpp/qwen3.8-flash`, and the redrive notice asking the
-session to continue there — then start the runner again. That outage is not a solo act:
-`infy:8080` also carries the pocket lanes, so it waits for the owner to be home.
+session to continue there — then start the runner again. Start the lane recorder first:
+`bash scripts/watch-lane.sh http://infy:8080/v1/models 10800 /tmp/failover-watch.log` logs every
+change of reachability with a clock, so the outage is measured rather than remembered, and it shows
+a pulled cable as timeouts rather than refusals. That outage is not a solo act: `infy:8080` also
+carries the pocket lanes, so it waits for the owner to be home.
 
 ## Tests
 
@@ -179,5 +182,6 @@ on two provider routes, and checks eight things:
 ## Layout
 
 `src/index.ts` the plugin; `tests/composition.spec.ts` the composition test;
-`scripts/run-composition.sh` how to run it on this rig; `cordis.patch.yml` the
+`scripts/run-composition.sh` how to run it on this rig; `scripts/watch-lane.sh` the lane
+recorder for the live test; `cordis.patch.yml` the
 bundle layer; `lib/` the committed build.

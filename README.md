@@ -165,15 +165,29 @@ turn recorded one attempt and no `llm/retry` rows, where the earlier dead turn r
 Not proven, and worth a quiet afternoon: why one attempt versus six, and whether a preset-level
 patch row *replaces* or *merges* an array config — which is what decides whether `failover: []`
 works as a per-seat opt-out. The runner-stop variant (`ssh infy` and
-`systemctl --user stop basalt.service`) is also untested, though a cable pull is the harsher case:
-it goes quiet instead of refusing, so every attempt returns `TIMEOUT` and never `TRANSPORT`.
-Start the lane recorder before any of it: `bash scripts/watch-lane.sh
-http://infy:8080/v1/models 10800 /tmp/failover-watch.log` logs every change of reachability with a
-clock, so the outage is measured rather than remembered. On the third test the recorder was useless
-as a clock — it had restarted at 20:32:17 with one sample in and saw the lane `down` at 20:34:41,
-lagging the hop — which is its own lesson: the recorder must outlive the host, not run as a job of
-the session that is being tested. That outage is not a solo act either: `infy:8080` carries the
-pocket lanes, so it waits for the owner to be home.
+`systemctl --user stop basalt.service`) is also untested, and it is a different case rather than an
+easier one: stopping the service leaves the host up, so the lane *refuses* and the code is
+`TRANSPORT`, while a pulled cable takes the WireGuard path down with it, the lane goes quiet, and
+every attempt comes back `TIMEOUT` — which is what the three live tests on 2026-12-07 exercised.
+
+Start the lane recorder before any of it, and start it detached so it outlives both the host and
+the session under test — as a harness background job it died with the 20:30:55 restart and had one
+sample in when the pull came:
+
+```bash
+nohup bash scripts/watch-lane.sh http://infy:8080/v1/models 10800 /tmp/failover-watch.log >/dev/null 2>&1 &
+```
+
+On the third test it clocked the outage but not in time to be the story's clock: `down` at 20:34:41,
+`up` again at 20:35:07 — a ~26 s window — while the hop had fired at 20:34:21, twenty seconds before
+the recorder noticed. Two causes, both fixed: the process had been restarted only 144 s earlier, and
+one `curl` call held the loop for all of those 144 s, because `--max-time` does not bound the name
+lookup and this box resolves `infy` through systemd-resolved rather than `/etc/hosts` — with the
+forwarder unreachable, each probe waited on a dead resolver instead of on the lane. The script now
+pins the hostname to its Tailscale address before the first probe and sends the old `host:port` as a
+`Host` header, which measures `dns=0.000016s` and `total=0.0055s` a sample here, and it falls back
+to the plain URL with a warning line if Tailscale has no answer. That outage is not a solo act
+either: `infy:8080` carries the pocket lanes, so it waits for the owner to be home.
 
 ## Tests
 

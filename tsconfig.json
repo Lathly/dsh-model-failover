@@ -1,0 +1,27 @@
+{
+  "extends": "../deepseek-harness/tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "lib",
+    "declaration": true,
+    "declarationDir": "lib/types",
+    "types": []
+  },
+  "include": [
+    "src"
+  ],
+  "references": [
+    {
+      "path": "../deepseek-harness/vendor/cordis"
+    },
+    {
+      "path": "../deepseek-harness/packages/core/agent"
+    },
+    {
+      "path": "../deepseek-harness/packages/core/session"
+    },
+    {
+      "path": "../deepseek-harness/packages/llm/llm"
+    }
+  ]
+}

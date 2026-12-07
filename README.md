@@ -1,0 +1,133 @@
+# @lathly/dsh-model-failover
+
+A DSH plugin that moves a seat onto a different model route when the route it was
+on has had enough. Without it, a provider that refuses to answer gets retried five
+times on the same dead route and the turn then ends: the retry executor re-runs the
+attempt it already ran. With it, the provider's own retries still run first, and
+what would have been the fifth failure becomes a hop — the seat records another
+route and wakes itself, so the interrupted work continues somewhere that answers.
+
+Built at the desk on 2026-12-07 for the household's own lanes, because "retries the
+same model 5 times then gives up" is the behavior the household has been living with.
+
+## Why the hop happens where it happens
+
+Four facts from the harness source decide the shape of this plugin:
+
+- A step's model selection is fixed at step preparation: `preStep` reads
+  `this.model.current()` once (`packages/core/agent-loop/src/agent.ts:290`) and the
+  retry loop inside `step()` re-prepares the request with that same
+  `decision.selection` (`agent.ts:431`).
+- The only action a listener may take on a failed request is `{ kind: 'retry' }`
+  (`packages/core/agent/src/runtime-types.ts:149`), which means "run it again as
+  you had it". Ask for it and you re-run the route that just failed.
+- `agent.model.select()` replaces the selection for the *next* preparation and
+  writes a durable `model/selection` record in the seat's own Session
+  (`runtime-types.ts:57-73`, `packages/core/agent/src/model-selection.ts:115`). It
+  does not touch the deployment default, so a hop never leaks to new sessions.
+- A wake is delivered only at an idle boundary: `wakeDriver` drops it while a live
+  driver is running, and a driver that died on an error claims no pending work
+  (`agent.ts:231-240`, `agent.ts:270-282`, `agent.ts:399`).
+
+So the plugin does two things, at the two boundaries that make them legal:
+
+1. On `agent/request-error` — reached after `@deepseek-ai/dsh-llm-retry` has
+   declined, because waterfall listeners run in registration order and this bundle
+   mounts downstream of `@deepseek-ai/dsh-base` — it records the next ladder route
+   with `agent.model.select()`, appends a `lathly/model-failover` record, and asks
+   for no retry. The turn ends with the provider's own error.
+2. On the `agent/status` transition to `idle` it queues the notice that wakes the
+   driver, which is where the interrupted turn's input is picked up on the new lane.
+
+## What it does and does not do
+
+It does:
+
+- Retry on the original route first. The provider's policy is untouched; this
+  plugin only ever sees the attempts that policy declined.
+- Never record the provider whose request just failed, even when the ladder starts
+  there, and never record a provider it already moved to inside the same step.
+- Hold a provider that failed off the ladder for `cooldownMs`, so two dead routes
+  do not ping-pong a seat between them. When no rung is left, the work stops and
+  the provider's error is what surfaces.
+- Write its own trail in the seat's log: one `lathly/model-failover` record per hop
+  (the route left, the route taken, the failure code) beside the `model/selection`
+  record the hop caused. Which model ran which leg is reconstructable from the
+  session log, which is the household's rule for a route change.
+
+It does not:
+
+- Rescue the request that failed. The turn ends with the provider's error; the hop
+  changes the next request. That is a limit of the harness, not of this plugin.
+- Hop on `MODEL_ROUTE_NOT_ALLOWED` by default. It is not in the default code set: a
+  silent hop over a route the deployment refused would defeat the spawn allow-list
+  and a QA gate's reserved weights. Add the code to `codes` if you want it moved.
+- Change the deployment default route, and therefore what a *new* session picks.
+
+## Config
+
+Written on the row the deployment mounts this plugin on. All fields optional.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `failover` | empty | The ladder: `provider`, `model`, optional `reasoningEffort`, in priority order. Empty means no opinion on any failure — the same behavior as not mounting the plugin. |
+| `codes` | the harness's retryable set: `EMPTY_RESPONSE`, `INVALID_TOOL_ARGUMENTS`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`, `TRANSPORT` | Failure codes that may trigger a hop. |
+| `cooldownMs` | `300000` | How long a provider that failed stays off the ladder. |
+| `redrive` | `true` | Queue the wake after a hop. Set `false` to record the route and let the next human message carry the work. |
+
+```yaml
+- update:
+  - id: model-failover
+    config:
+      failover:
+        - provider: bailian-tpp
+          model: qwen3.8-flash
+        - provider: freellmapi
+          model: auto:default
+```
+
+## Mounting
+
+`lib/` is committed, as in the sibling `@lathly` bundles, so a `github:` install
+needs no build step.
+
+1. Add the bundle to the profile: `"@lathly/dsh-model-failover": "github:Lathly/dsh-model-failover#v0.1.0"` in `profiles/web/package.json` dependencies, and `@lathly/dsh-model-failover` in `dsh.profile.bundles` **after** `@deepseek-ai/dsh-base` — registration order is what puts this listener behind the retry executor.
+2. Write the ladder on the host patch row, per seat, as above.
+3. Install and restart the host. `@deepseek-ai/*` resolves through the profile's `pnpm-workspace.yaml` overrides to this checkout's builds, so the plugin shares one instance of each host package with the composition instead of pulling a published copy.
+
+The repo has no git remote yet; push it to `Lathly/dsh-model-failover` before
+mounting it by `github:`.
+
+## Tests
+
+```bash
+bash scripts/run-composition.sh          # DSH_CHECKOUT=/path/to/deepseek-harness to point elsewhere
+```
+
+The script mirrors `src/` and `tests/` into a temporary package directory inside
+the harness checkout (the only place where `@deepseek-ai/*` resolves as source),
+runs `vitest` and `tsc -b` against the mirror, and removes it again. The mirrored
+files are byte-identical to the ones committed here.
+
+`tests/composition.spec.ts` boots a real composition — the LLM runtime, a session
+store, the projections, the system prompt, the tool runtime, the agent loop, and
+`dsh-llm-retry` mounted ahead of this plugin — with one scripted adapter registered
+on two provider routes, and checks six things:
+
+1. A dead route moves the seat to the next rung and the interrupted prompt continues
+   there, with the hop recorded.
+2. The provider that just failed is never the route recorded, even when it is rung one.
+3. A provider that failed is held off, so a second dead route ends the work instead
+   of cycling.
+4. A code outside `codes` gets no opinion: no hop, no selection record, the turn
+   fails as it does today.
+5. An empty ladder behaves exactly like an unmounted plugin: one retry on the same
+   route, then the turn ends.
+6. Ordering: the provider's own retries run first; the hop happens only after they
+   are exhausted.
+
+## Layout
+
+`src/index.ts` the plugin; `tests/composition.spec.ts` the composition test;
+`scripts/run-composition.sh` how to run it on this rig; `cordis.patch.yml` the
+bundle layer; `lib/` the committed build.

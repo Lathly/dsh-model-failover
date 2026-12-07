@@ -1,0 +1,42 @@
+{
+  "name": "@lathly/dsh-model-failover",
+  "description": "DSH route failover \u2014 move a seat onto another model route when its provider's own retries are exhausted, instead of ending the turn on the dead route",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lathly/dsh-model-failover.git"
+  },
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "files": [
+    "lib/",
+    "src/",
+    "README.md",
+    "cordis.patch.yml"
+  ],
+  "dependencies": {
+    "@deepseek-ai/cordis": "^0.1.0",
+    "@deepseek-ai/dsh-agent": "^0.1.0",
+    "@deepseek-ai/dsh-llm": "^0.1.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-session": "^0.1.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "test": "bash scripts/run-composition.sh"
+  }
+}

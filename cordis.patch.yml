@@ -1,0 +1,20 @@
+# dsh-model-failover bundle layer: mounts the function plugin that moves a seat
+# onto another route when its provider's own retry policy declines an attempt.
+# The row must come after '@deepseek-ai/dsh-base' in the profile's
+# `dsh.profile.bundles`, because waterfall listeners run in registration order
+# and the base bundle is what mounts '@deepseek-ai/dsh-llm-retry': this plugin
+# is reached exactly for the attempts the retry executor has already given up on.
+# The `failover` ladder is per seat, so no config belongs here; write it on the
+# host patch row in the deployment profile, for example:
+#
+#   - update:
+#     - id: model-failover
+#       config:
+#         failover:
+#           - provider: bailian-tpp
+#             model: qwen3.8-flash
+#           - provider: freellmapi
+#             model: auto:default
+- insert:
+  - id: model-failover
+    name: '@lathly/dsh-model-failover'

@@ -5,8 +5,8 @@
 #
 #   bash scripts/watch-lane.sh [url] [seconds] [logfile]
 #
-# Run it detached — `nohup bash scripts/watch-lane.sh … >/dev/null 2>&1 &` — so it outlives the
-# host and the session under test. As a harness background job it dies with the lane it is
+# Run it detached — `setsid nohup bash scripts/watch-lane.sh … >/dev/null 2>&1 &` — so it outlives
+# the host and the session under test. As a harness background job it dies with the lane it is
 # measuring, which is how the 2026-12-07 20:34 pull got recorded one sample late.
 #
 # On this rig the lane is the one `basalt.service` serves on infy over Tailscale:

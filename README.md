@@ -175,7 +175,7 @@ the session under test — as a harness background job it died with the 20:30:55
 sample in when the pull came:
 
 ```bash
-nohup bash scripts/watch-lane.sh http://infy:8080/v1/models 10800 /tmp/failover-watch.log >/dev/null 2>&1 &
+setsid nohup bash scripts/watch-lane.sh http://infy:8080/v1/models 10800 /tmp/failover-watch.log >/dev/null 2>&1 &
 ```
 
 On the third test it clocked the outage but not in time to be the story's clock: `down` at 20:34:41,

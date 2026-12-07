@@ -97,7 +97,7 @@ row or the host.
 `lib/` is committed, as in the sibling `@lathly` bundles, so a `github:` install
 needs no build step.
 
-1. Add the bundle to the profile: `"@lathly/dsh-model-failover": "github:Lathly/dsh-model-failover#v0.1.1"` in `profiles/web/package.json` dependencies, and `@lathly/dsh-model-failover` in `dsh.profile.bundles` **after** `@deepseek-ai/dsh-base` — registration order is what puts this listener behind the retry executor.
+1. Add the bundle to the profile: `"@lathly/dsh-model-failover": "github:Lathly/dsh-model-failover#v0.1.2"` in `profiles/web/package.json` dependencies, and `@lathly/dsh-model-failover` in `dsh.profile.bundles` **after** `@deepseek-ai/dsh-base` — registration order is what puts this listener behind the retry executor.
 2. Write the ladder on a patch row. Host level reaches every seat, preset sessions
    included; a seat that wants a shorter ladder or none gets its own row inside its preset
    block.
@@ -128,13 +128,24 @@ Pushed to `Lathly/dsh-model-failover` (public, `main`, tag `v0.1.1`), installed 
 `profiles/web/cordis.patch.yml`, and `pnpm dsh --profile web --dump-config` exits 0 with it
 attached to the `model-failover` node.
 
-The first outage test on 2026-12-07 did not hop, and the reason was this bundle's own mount
-order rather than the mechanism: the host that booted at 07:12 mounted the row the bundle
-contributes, which carries no config, so that instance held an empty ladder; the ladder row
-landed 79 minutes later on a patch layer that never put it in front of the running instance.
-Same PID from boot to the failed turn, no `lathly/model-failover` record and no
-`model/selection` record in the seat's log. v0.1.1 removes the mount-time read, and the state
-file removes the guesswork. The host has been restarted since with the row on disk.
+Neither outage test on 2026-12-07 hopped, and the cause was this bundle's own config schema.
+v0.1.0 exported a hand-written `~standard` whose `validate` returned the value itself. Cord's
+`resolveConfig` reads `result.value` out of the standard-schema result
+(`vendor/cordis/src/fiber.ts:83`), so what the mounted fiber was handed is `undefined`: an empty
+ladder, in both hosts — the one that booted at 07:12 before the ladder row existed, and the one
+that booted at 19:01:49 with the row already on disk. `pnpm dsh --profile web --dump-config`
+printed the ladder in both cases, because a dump prints the composed row and not what the fiber
+received: a row on a node is not evidence that a plugin read it. Both failed turns had the same
+shape in the seat's log — six attempts 10.5 s apart, ~78 s from step start to `turn/end`,
+`{"code":"TIMEOUT"}`, no `lathly/model-failover` row and no `model/selection` row. The second one
+ran inside an outage the lane recorder clocked: down 20:20:41, reachable again 20:23:26, 165 s,
+the first sample after recovery connecting in 0.48 s over the same direct path.
+
+v0.1.1 swaps the hand-written validator for the bundle's own schema — the same path the
+state-file test mounts through, which is why that test now pins the contract — and the state file
+makes what an instance believes readable from disk. What remains unproven is whether the listener
+is consulted inside the real host: a `~/.dsh/model-failover.json` printing the three-rung ladder
+with `hops` still 0 after a provider death points at the hook rather than the config.
 
 **Outstanding: no behavioural test against a provider that really goes away.** The eight tests
 below exercise the mechanism against a scripted adapter. The live version is a stopped runner
@@ -161,7 +172,7 @@ files are byte-identical to the ones committed here.
 `tests/composition.spec.ts` boots a real composition — the LLM runtime, a session
 store, the projections, the system prompt, the tool runtime, the agent loop, and
 `dsh-llm-retry` mounted ahead of this plugin — with one scripted adapter registered
-on two provider routes, and checks eight things:
+on two provider routes, and checks nine things:
 
 1. A dead route moves the seat to the next rung and the interrupted prompt continues
    there, with the hop recorded.
@@ -178,6 +189,8 @@ on two provider routes, and checks eight things:
    reference, not the value it resolved at mount.
 8. The instance reports the ladder it holds, and the hop it took, to its state file;
    mounting a row's content hands `apply` references rather than plain values.
+9. The config gate is honest about its contract: a validator that returns the value instead of
+   `{ value }` leaves the mounted plugin holding `undefined`, which is what v0.1.0 shipped.
 
 ## Layout
 

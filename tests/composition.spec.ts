@@ -270,6 +270,28 @@ describe('route failover after an exhausted provider policy', () => {
     ])
   })
 
+  it('hands a plugin `undefined` when its validator returns the value instead of `{ value }', async () => {
+    // The gate every mounted plugin passes: `runtime.Config` is the plugin's own `Config`
+    // metadata (`vendor/cordis/src/registry.ts:326`), and a starting fiber resolves its row
+    // through it keeping `result.value` (`vendor/cordis/src/fiber.ts:83`). A validator that
+    // returns the value itself has nothing in `value`, so the plugin gets `undefined` — the
+    // shape v0.1.0 shipped, which is why two hosts held an empty ladder with a ladder on their node.
+    const received: unknown[] = []
+    const ctx = new Context()
+    await ctx.plugin(Object.assign((_inner: Context, config: unknown) => {
+      received.push(config)
+    }, {
+      Config: {
+        '~standard': {
+          version: 1 as const,
+          vendor: 'value-returning-validator',
+          validate: (value: unknown) => (value ?? {}) as never,
+        },
+      },
+    }), { failover: [{ provider: 'other', model: 'other' }] })
+    expect(received).toEqual([undefined])
+  })
+
   it('reports the ladder and the hop it holds to its state file', async () => {
     const { ctx, mounted, stateFile } = await harness([
       new LlmError('connection refused', 'TRANSPORT'),
@@ -280,9 +302,13 @@ describe('route failover after an exhausted provider policy', () => {
     })
     context = ctx
 
-    // The row is YAML content; what `apply` received is references, which is what a later
-    // patch edit writes into without restarting this instance.
+    // A row's content mounted through the plugin's own schema. `resolveConfig` keeps
+    // `result.value` from the standard-schema validator, so a validator that returns the value
+    // itself instead of `{ value }` hands the plugin `undefined`: that is what v0.1.0 did, and it
+    // left two host instances holding an empty ladder while `--dump-config` printed the row.
+    // References are what a later patch edit writes into without restarting this instance.
     expect(mounted.config!.failover).toHaveProperty('get')
+    expect(mounted.config!.failover.get()).toEqual([{ provider: 'other', model: 'other' }])
 
     const before = JSON.parse(readFileSync(stateFile, 'utf8'))
     expect(before).toMatchObject({
